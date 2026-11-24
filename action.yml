@@ -1,0 +1,121 @@
+name: "FuXi"
+description: >-
+  Run FuXi, FUXI's AI coding agent, inside GitHub Actions: respond to @fuxi
+  mentions in issues and pull requests, or run any custom prompt headlessly.
+  FuXi is installed from the official bootstrap installer and driven through its
+  headless print mode (-p); it never depends on a third-party vendor's Action.
+branding:
+  icon: "terminal"
+  color: "purple"
+
+inputs:
+  fuxi_oauth_token:
+    description: >-
+      FuXi account OAuth token. Create one with `fuxi setup-token` and store it as a
+      repository secret (e.g. FUXI_OAUTH_TOKEN). Required: the FuXi account session is
+      the prerequisite for loading any model, independent of the model provider key.
+    required: true
+  trigger_phrase:
+    description: "Phrase that invokes FuXi in an issue or pull-request comment."
+    required: false
+    default: "@fuxi"
+  prompt:
+    description: >-
+      Explicit prompt for FuXi. When empty, FuXi derives the prompt from the triggering
+      issue/PR comment or issue body, with the trigger phrase removed.
+    required: false
+    default: ""
+  allowed_tools:
+    description: "Comma-separated tool allow-list forwarded to --allowed-tools."
+    required: false
+    default: ""
+  permission_mode:
+    description: "Permission mode: default | plan | bypassPermissions."
+    required: false
+    default: "default"
+  max_turns:
+    description: "Limit agentic loop iterations (--max-turns). Empty = model default."
+    required: false
+    default: ""
+  fuxi_args:
+    description: "Extra CLI arguments appended verbatim to the fuxi invocation."
+    required: false
+    default: ""
+  version:
+    description: "FuXi version to install: latest | stable | X.Y.Z."
+    required: false
+    default: "latest"
+
+outputs:
+  result:
+    description: "FuXi's final assistant text (print-mode output)."
+    value: ${{ steps.run.outputs.result }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install FuXi
+      id: install
+      shell: bash
+      env:
+        FUXI_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        echo "::group::Installing FuXi (${FUXI_VERSION})"
+        curl -fsSL https://downloads.fuxicode.com/bootstrap.sh | bash -s -- "${FUXI_VERSION}"
+        echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+        export PATH="${HOME}/.local/bin:${PATH}"
+        fuxi --version
+        echo "::endgroup::"
+
+    - name: Run FuXi
+      id: run
+      shell: bash
+      env:
+        FUXI_OAUTH_TOKEN: ${{ inputs.fuxi_oauth_token }}
+        INPUT_TRIGGER: ${{ inputs.trigger_phrase }}
+        INPUT_PROMPT: ${{ inputs.prompt }}
+        INPUT_ALLOWED_TOOLS: ${{ inputs.allowed_tools }}
+        INPUT_PERMISSION_MODE: ${{ inputs.permission_mode }}
+        INPUT_MAX_TURNS: ${{ inputs.max_turns }}
+        INPUT_FUXI_ARGS: ${{ inputs.fuxi_args }}
+      run: |
+        set -euo pipefail
+        export PATH="${HOME}/.local/bin:${PATH}"
+
+        # Derive the prompt from the event when none was supplied.
+        prompt="${INPUT_PROMPT}"
+        if [ -z "${prompt}" ]; then
+          payload="${GITHUB_EVENT_PATH:-}"
+          if [ -n "${payload}" ] && [ -f "${payload}" ]; then
+            prompt="$(jq -r \
+              '.comment.body // .review.body // .issue.body // .issue.title // ""' \
+              "${payload}" 2>/dev/null || true)"
+          fi
+        fi
+        if [ -z "${prompt}" ]; then
+          echo "::error::No prompt supplied and none could be derived from the event."
+          exit 1
+        fi
+        # Strip the trigger phrase if present (first occurrence).
+        if [ -n "${INPUT_TRIGGER}" ]; then
+          prompt="${prompt/"${INPUT_TRIGGER}"/}"
+        fi
+
+        args=(-p "${prompt}")
+        [ -n "${INPUT_ALLOWED_TOOLS}" ]   && args+=(--allowed-tools "${INPUT_ALLOWED_TOOLS}")
+        [ -n "${INPUT_PERMISSION_MODE}" ] && args+=(--permission-mode "${INPUT_PERMISSION_MODE}")
+        [ -n "${INPUT_MAX_TURNS}" ]       && args+=(--max-turns "${INPUT_MAX_TURNS}")
+        if [ -n "${INPUT_FUXI_ARGS}" ]; then
+          # Word-split the caller's extra args (shellcheck-clean via array).
+          read -r -a extra <<< "${INPUT_FUXI_ARGS}"
+          args+=("${extra[@]}")
+        fi
+
+        out="$(fuxi "${args[@]}")"
+        printf '%s\n' "${out}" | tee fuxi-output.txt
+        {
+          echo "result<<FUXI_RESULT_EOF"
+          printf '%s\n' "${out}"
+          echo "FUXI_RESULT_EOF"
+        } >> "${GITHUB_OUTPUT}"
